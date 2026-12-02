@@ -32,8 +32,42 @@ function parseViews(s) {
     return Math.round(n);
 }
 
+function channelName(v) {
+    return textOf(v.ownerText?.runs)
+        || textOf(v.longBylineText?.runs)
+        || textOf(v.shortBylineText?.runs)
+        || '';
+}
+
+function channelUrl(v) {
+    const run = (v.ownerText?.runs || v.longBylineText?.runs || v.shortBylineText?.runs || [])[0];
+    const base = run?.navigationEndpoint?.browseEndpoint?.canonicalBaseUrl
+        || run?.navigationEndpoint?.browseEndpoint?.browseId
+        || '';
+    if (!base) return '';
+    if (base.startsWith('/')) return 'https://www.youtube.com' + base;
+    if (base.startsWith('UC')) return 'https://www.youtube.com/channel/' + base;
+    return base;
+}
+
 function isVideoId(q) {
     return /^[a-zA-Z0-9_-]{11}$/.test(String(q).trim());
+}
+
+function extractVideoId(q) {
+    const s = String(q).trim();
+    if (/^[a-zA-Z0-9_-]{11}$/.test(s)) return s;
+    const m = s.match(/(?:youtube\.com\/(?:watch\?v=|shorts\/|embed\/|v\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/);
+    return m ? m[1] : null;
+}
+
+function videoUrl(id) {
+    return 'https://www.youtube.com/watch?v=' + id;
+}
+
+function bestThumb(thumbs) {
+    if (!thumbs || !thumbs.length) return '';
+    return thumbs[thumbs.length - 1].url || '';
 }
 
 async function byVideoId(videoId) {
@@ -47,51 +81,64 @@ async function byVideoId(videoId) {
             if (res.data?.videoDetails?.videoId) d = res.data.videoDetails;
         } catch (e) { d = null; }
     }
-    if (!d || !d.videoId) {
-        let title = '';
-        let author = '';
-        let views = 0;
-        try {
-            const oe = await axios.get('https://www.youtube.com/oembed?url=' + encodeURIComponent('https://www.youtube.com/watch?v=' + videoId) + '&format=json', { headers: HEADERS, timeout: 15000 });
-            title = oe.data?.title || '';
-            author = oe.data?.author_name || '';
-        } catch (e) { /* keep empty */ }
-        if (title) {
-            try {
-                const s = await search(title);
-                const hit = (s.videos || []).find(v => v.videoId === videoId);
-                if (hit) views = hit.views || 0;
-            } catch (e) { /* keep 0 */ }
-        }
-        return { videos: [{
-            videoId: videoId,
-            title: title,
-            url: 'https://www.youtube.com/watch?v=' + videoId,
-            thumbnail: 'https://i.ytimg.com/vi/' + videoId + '/hqdefault.jpg',
-            timestamp: '',
-            views: views,
-            author: { name: author, url: '' },
-            description: ''
-        }] };
+    if (d && d.videoId) {
+        const thumbs = d.thumbnail?.thumbnails || [];
+        const secs = Number(d.lengthSeconds || 0);
+        return {
+            videos: [{
+                videoId: d.videoId,
+                title: d.title || '',
+                url: videoUrl(d.videoId),
+                thumbnail: bestThumb(thumbs) || 'https://i.ytimg.com/vi/' + d.videoId + '/hqdefault.jpg',
+                timestamp: secs ? Math.floor(secs / 60) + ':' + String(secs % 60).padStart(2, '0') : '',
+                views: parseViews(d.viewCount),
+                author: { name: d.author || '', url: d.channelId ? 'https://www.youtube.com/channel/' + d.channelId : '' },
+                description: d.shortDescription || ''
+            }]
+        };
     }
-    const thumbs = d.thumbnail?.thumbnails || [];
+    let title = '';
+    let author = '';
+    try {
+        const oe = await axios.get('https://www.youtube.com/oembed?url=' + encodeURIComponent(videoUrl(videoId)) + '&format=json', { headers: HEADERS, timeout: 15000 });
+        title = oe.data?.title || '';
+        author = oe.data?.author_name || '';
+    } catch (e) { /* keep empty */ }
+    let views = 0;
+    let timestamp = '';
+    let thumbnail = 'https://i.ytimg.com/vi/' + videoId + '/hqdefault.jpg';
+    let authorUrl = '';
+    if (title) {
+        try {
+            const s = await search(title);
+            const hit = (s.videos || []).find(v => v.videoId === videoId);
+            if (hit) {
+                views = hit.views || 0;
+                timestamp = hit.timestamp || '';
+                thumbnail = hit.thumbnail || thumbnail;
+                author = hit.author?.name || author;
+                authorUrl = hit.author?.url || '';
+            }
+        } catch (e) { /* keep defaults */ }
+    }
     return {
         videos: [{
-            videoId: d.videoId,
-            title: d.title || '',
-            url: 'https://www.youtube.com/watch?v=' + d.videoId,
-            thumbnail: thumbs.length ? thumbs[thumbs.length - 1].url : '',
-            timestamp: d.lengthSeconds ? String(Math.floor(Number(d.lengthSeconds) / 60)) + ':' + String(Number(d.lengthSeconds) % 60).padStart(2, '0') : '',
-            views: parseViews(d.viewCount),
-            author: { name: d.author || '', url: '' },
-            description: d.shortDescription || ''
+            videoId: videoId,
+            title: title,
+            url: videoUrl(videoId),
+            thumbnail: thumbnail,
+            timestamp: timestamp,
+            views: views,
+            author: { name: author, url: authorUrl },
+            description: ''
         }]
     };
 }
 
 async function search(query) {
     const q = String(query).trim();
-    if (isVideoId(q)) return byVideoId(q);
+    const vid = extractVideoId(q);
+    if (vid) return byVideoId(vid);
     const res = await axios.post(SEARCH_URL, {
         context: { client: CLIENT },
         query: q
@@ -103,15 +150,14 @@ async function search(query) {
         for (const it of items) {
             const v = it.videoRenderer;
             if (!v || !v.videoId) continue;
-            const thumbs = v.thumbnail?.thumbnails || [];
             videos.push({
                 videoId: v.videoId,
                 title: textOf(v.title?.runs),
-                url: 'https://www.youtube.com/watch?v=' + v.videoId,
-                thumbnail: thumbs.length ? thumbs[thumbs.length - 1].url : '',
+                url: videoUrl(v.videoId),
+                thumbnail: bestThumb(v.thumbnail?.thumbnails) || 'https://i.ytimg.com/vi/' + v.videoId + '/hqdefault.jpg',
                 timestamp: v.lengthText?.simpleText || '',
                 views: parseViews(v.viewCountText?.simpleText || textOf(v.viewCountText?.runs)),
-                author: { name: textOf(v.ownerText?.runs), url: '' },
+                author: { name: channelName(v), url: channelUrl(v) },
                 description: textOf(v.detailedMetadataSnippets?.[0]?.snippetText?.runs)
             });
         }
